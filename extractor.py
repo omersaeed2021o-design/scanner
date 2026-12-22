@@ -5,7 +5,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pypdfium2 as pdfium
 from google import genai
@@ -13,22 +13,22 @@ from google.genai import types
 from PIL import Image
 from pydantic import BaseModel, Field
 
-DEFAULT_MODEL = "gemini-4-helium"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 AVAILABLE_MODELS = [
-    "gemini-4-helium",
-    "gemini-helium",
     "gemini-4-hydrogen",
-    "gemini-3.5-flash",
+    "gemini-4-helium",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.8-flash",
+    "gemini-helium",
     "gemini-4-carbon",
     "gemini-4-neon",
 ]
 FALLBACK_MODELS = [
-    "gemini-4-helium",
     "gemini-4-hydrogen",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-4-helium",
+    "gemini-3.5-flash",
 ]
 
 REQUEST_TIMEOUT_MS = 90_000  # 90 seconds per API request so a single page never hangs forever
@@ -154,6 +154,15 @@ class IDRecord(BaseModel):
             "List of field names where the scan was blurry, faded, stamped over, or slightly uncertain "
             "(e.g., ['file_number', 'individual_number']). STILL write your best reading in the field itself "
             "so it can be displayed and highlighted in yellow for quick verification."
+        ),
+    )
+    person_role: Literal["main_cardholder", "principal_applicant_header", "dependent_child"] = Field(
+        default="main_cardholder",
+        description=(
+            "Role on the UNHCR card: 'main_cardholder' for the main person on the RIGHT side (with the photo, "
+            "UNHCR logo, issue/expiry dates, and residence address); 'principal_applicant_header' if only from "
+            "the top file-holder header; 'dependent_child' if from the LEFT-side children/dependents list "
+            "(do NOT extract dependents; only extract 'main_cardholder')."
         ),
     )
     needs_review: bool = Field(
@@ -343,6 +352,7 @@ def _postprocess_record(record: IDRecord) -> IDRecord:
         issue_date=values["issue_date"],
         expiry_date=values["expiry_date"],
         uncertain_fields=sorted(uncertain_set),
+        person_role=record.person_role,
         needs_review=needs_review,
         notes=final_notes,
     )
@@ -448,12 +458,16 @@ def deduplicate_page_records(
     """
     Clean up page-level extraction artifacts:
     1. Drop completely empty phantom rows (all 8 core extracted fields are None).
-    2. Merge & remove Principal-Applicant-at-top splits so ONLY the Cardholder below is kept
+    2. Drop any record classified as 'dependent_child' (left-side children/dependents list).
+    3. Merge & remove Principal-Applicant-at-top splits so ONLY the Cardholder below is kept
        (preserving the top file_number on the cardholder record).
-    3. Remove exact duplicates (same individual_number on the same page).
-    4. If single_id_per_page is enabled and >1 records remain, keep the bottom cardholder record.
+    4. Remove exact duplicates (same individual_number on the same page).
+    5. If single_id_per_page is enabled and >1 records remain, keep the main cardholder record.
     """
-    non_empty = [r for r in records if _count_filled_extracted(r) > 0]
+    non_empty = [
+        r for r in records
+        if _count_filled_extracted(r) > 0 and r.person_role != "dependent_child"
+    ]
     if len(non_empty) <= 1:
         return non_empty
 
@@ -470,6 +484,10 @@ def deduplicate_page_records(
             top_details = _count_cardholder_details(r_top)
             bot_details = _count_cardholder_details(r_bot)
 
+            is_role_pa_split = (
+                r_top.person_role == "principal_applicant_header"
+                and r_bot.person_role == "main_cardholder"
+            )
             is_pa_header_split = (same_file or top_has_file_bot_missing) and top_details <= 1 and bot_details >= 2
             is_duplicated_card_split = (
                 same_file
@@ -484,7 +502,7 @@ def deduplicate_page_records(
                 and r_top.individual_number == r_bot.individual_number
             )
 
-            if is_pa_header_split or is_duplicated_card_split or is_exact_same_person:
+            if is_role_pa_split or is_pa_header_split or is_duplicated_card_split or is_exact_same_person:
                 merged_list.append(_merge_top_into_bottom(r_top, r_bot))
                 i += 2
                 continue
@@ -493,10 +511,17 @@ def deduplicate_page_records(
         i += 1
 
     if single_id_per_page and len(merged_list) > 1:
-        chosen = merged_list[-1]
-        for earlier in merged_list[:-1]:
-            if not chosen.file_number and earlier.file_number:
-                chosen = _merge_top_into_bottom(earlier, chosen)
+        chosen = max(
+            merged_list,
+            key=lambda r: (
+                1 if r.person_role == "main_cardholder" else 0,
+                _count_filled_extracted(r),
+                _count_cardholder_details(r),
+            ),
+        )
+        for other in merged_list:
+            if other is not chosen and not chosen.file_number and other.file_number:
+                chosen = _merge_top_into_bottom(other, chosen)
         return [chosen]
 
     return merged_list
@@ -547,6 +572,11 @@ def extract_ids_from_image(
     prompt = (
         "Follow the extraction rules carefully to extract ID card records from the attached scanned page image.\n"
         f"{cardinality_rule}"
+        "MAIN PERSON WITH PHOTO ONLY (STRICTLY IGNORE DEPENDENTS/CHILDREN): A folded UNHCR card has two halves. "
+        "Extract ONLY the single main person on the half that has the UNHCR blue logo, barcode, cardholder's PHOTO, "
+        "`تاريخ إصدار البطاقة`, `تاريخ الانتهاء`, and `عنوان الإقامة بمصر` (the RIGHT side when upright). "
+        "COMPLETELY IGNORE the opposite half (LEFT side when upright) that lists children / dependents "
+        "(`أفراد الأسرة` / `المعالين` / `الأطفال` / Dependents table) — NEVER extract any child or dependent.\n"
         "FIELD-BY-FIELD RULE (CRITICAL): Evaluate every field independently (`file_number`, `individual_number`, "
         "`full_name_ar`, `full_name`, `gender`, `date_of_birth`, `nationality`, `residence_area`). "
         "NEVER leave the full row blank because one or two fields are unclear! If e.g. `date_of_birth` is blurry "
@@ -564,39 +594,66 @@ def extract_ids_from_image(
     response = None
     last_error: Exception | None = None
 
-    for candidate_model in models_to_try:
-        use_thinking_budget_zero = fast_mode
-        for attempt in range(2):
-            try:
-                config_kwargs: dict[str, Any] = {
-                    "response_mime_type": "application/json",
-                    "response_schema": PageExtractionResult,
-                    "temperature": 0.0,
-                }
-                if use_thinking_budget_zero:
-                    config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    def _parse_retry_delay_seconds(err_text: str) -> float | None:
+        m = re.search(r"retry in (\d+(?:\.\d+)?)s", err_text, flags=re.IGNORECASE)
+        if m:
+            return float(m.group(1))
+        m2 = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", err_text)
+        if m2:
+            return float(m2.group(1))
+        return None
 
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=[prompt, image_part],
-                    config=types.GenerateContentConfig(**config_kwargs),
-                )
-                break
-            except Exception as exc:
-                last_error = exc
-                err_str = str(exc)
-                if use_thinking_budget_zero and ("thinking" in err_str.lower() or "400" in err_str):
-                    use_thinking_budget_zero = False
-                    continue
-                is_transient = "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str
-                if is_transient and attempt == 0:
-                    time.sleep(1.5)
-                    continue
-                if is_transient or "404" in err_str or "NOT_FOUND" in err_str:
+    # Pass 1: try each model quickly; if all hit 429 rate limits, wait for Google's retryDelay and retry cleanly
+    for round_idx in range(2):
+        shortest_retry_wait: float | None = None
+        for candidate_model in models_to_try:
+            use_thinking_budget_zero = fast_mode
+            for attempt in range(2):
+                try:
+                    config_kwargs: dict[str, Any] = {
+                        "response_mime_type": "application/json",
+                        "response_schema": PageExtractionResult,
+                        "temperature": 0.0,
+                    }
+                    if use_thinking_budget_zero:
+                        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+                    response = client.models.generate_content(
+                        model=candidate_model,
+                        contents=[prompt, image_part],
+                        config=types.GenerateContentConfig(**config_kwargs),
+                    )
                     break
-                raise
+                except Exception as exc:
+                    last_error = exc
+                    err_str = str(exc)
+                    if use_thinking_budget_zero and ("thinking" in err_str.lower() or "400" in err_str):
+                        use_thinking_budget_zero = False
+                        continue
+                    is_429 = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+                    is_503 = "503" in err_str or "UNAVAILABLE" in err_str
+                    if is_429:
+                        delay = _parse_retry_delay_seconds(err_str)
+                        if delay is not None:
+                            shortest_retry_wait = delay if shortest_retry_wait is None else min(shortest_retry_wait, delay)
+                        break  # Immediately try next fallback model before sleeping
+                    if is_503 and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    if is_503 or "404" in err_str or "NOT_FOUND" in err_str:
+                        break
+                    raise
+            if response is not None:
+                break
+
         if response is not None:
             break
+
+        # If every model hit 429 on round 0, sleep for Google's requested retryDelay (+2s buffer) and try round 1
+        if round_idx == 0 and shortest_retry_wait is not None:
+            time.sleep(min(shortest_retry_wait + 2.0, 65.0))
+            continue
+        break
 
     if response is None:
         raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")

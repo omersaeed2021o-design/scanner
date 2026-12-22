@@ -391,7 +391,7 @@ with st.sidebar:
         "Gemini Vision Model",
         options=AVAILABLE_MODELS,
         index=AVAILABLE_MODELS.index(DEFAULT_MODEL),
-        help="gemini-4-helium is the default (fast & verified on your API key); automatically falls back to gemini-4-hydrogen / gemini-3.5-flash on temporary high demand or quota limits.",
+        help="gemini-4-hydrogen is the default (most reliable on Free Tier); automatically falls back and waits on 429 rate limits.",
     )
 
     render_dpi = st.select_slider(
@@ -403,16 +403,16 @@ with st.sidebar:
 
     single_id_per_page = st.checkbox(
         "1 ID card per page (strict)",
-        value=False,
-        help="Enable if every page has only 1 ID card (guarantees at most 1 row per page, keeping only the cardholder section below). Leave unchecked for pages with multiple IDs scanned together.",
+        value=True,
+        help="Enabled by default so each page extracts ONLY the 1 main cardholder (ignoring left-side dependents/children). Uncheck only if 2+ separate physical ID cards are scanned on one page.",
     )
 
     max_workers = st.slider(
         "Parallel Pages (Speed)",
         min_value=1,
         max_value=8,
-        value=5,
-        help="Number of pages sent to Gemini at the same time. 5 is ~5x faster than 1-by-1.",
+        value=2,
+        help="2–3 is recommended on the Gemini Free Tier (15 requests/min limit) to avoid 429 rate-limit errors.",
     )
 
     fast_mode = st.checkbox(
